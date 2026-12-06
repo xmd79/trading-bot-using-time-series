@@ -1,84 +1,76 @@
 #!/usr/bin/env python3
 """
-FFT Scalper 15s — KuCoin Futures Edition (auto25x_fft.py)
-============================================================
-Replaces the 5-condition logic of auto25x.py with an FFT-driven 15s scalper
-that uses a 1-minute argmin/argmax backup.
+FFT Scalper 15s — KuCoin Futures Edition with Kraken Futures data feed (v2)
+=============================================================================
+Data feed:
+  - 15s TF  : REAL-TIME, aggregated from the Kraken Futures WebSocket trade
+              feed (wss://futures.kraken.com/ws/v1) as trades stream in.
+              Each individual trade {side, qty, price, time} is bucketed into
+              a 15-second grid. buy_vol / sell_vol are tracked natively from
+              the trade side, so volume confirmation no longer needs the
+              close>=open heuristic.
+  - 1m  TF  : HISTORICAL, fetched from the Kraken Futures REST chart endpoint
+              https://futures.kraken.com/api/charts/v1/trade/{symbol}/1m
+              (returns up to 2000 candles, ~33h of history).
+              Polled every minute; cached between polls.
+  - Backtest warmup: Kraken Futures REST has no native 15s history, so the
+              instant backtest uses 1m candles linearly resampled to 15s
+              (forward interpolation of close prices). As the WebSocket
+              trade buffer accumulates real 15s bars over time, the live FFT
+              window migrates from resampled 1m -> native 15s automatically.
 
-STRATEGY
---------
-Primary TF : 15 seconds (aggregated from Binance 1s spot candles)
-Backup  TF : 1 minute   (Binance or KuCoin)
+Strategy (unchanged from v1):
+  1m backup: argmin/argmax of last 500 1m bars.
+    LL (argmin) more recent than HH (argmax) -> UP cycle, LONG bias.
+    HH (argmax) more recent than LL (argmin) -> DROP cycle, SHORT bias.
+    --ext-max-age N: skip if latest extreme is older than N 1m bars.
 
-1m backup (argmin vs argmax of the last 500 1m bars):
-    If the global lowest low  (LL = argmin) is more recent than the global
-    highest high (HH = argmax) -> UP cycle, LONG bias.
-    If the global highest high (HH = argmax) is more recent -> DROP cycle,
-    SHORT bias.
-    Optional --ext-max-age N skips the setup if the latest extreme is older
-    than N 1m bars. Strength = how far apart the two extremes are
-    (0 = adjacent, 1 = opposite ends of the window).
-
-15s FFT (last 500 detrended 15s log-prices):
-    For every frequency bin k we compute its complex contribution at the
-    LL position (argmin) and at the HH position (argmax):
+  15s FFT: spectrum of last 500 detrended 15s log-prices.
+    Per-bin contribution at LL and HH positions:
         contrib(k, t) = spectrum[k] * exp(2*pi*i*k*t/N) / N
-    The bin with the most-negative real contribution at LL is the "LL
-    frequency" (it pushes price DOWN hardest at the LL).
-    The bin with the most-positive real contribution at HH is the "HH
-    frequency" (it pushes price UP hardest at the HH).
-    The strongest bins are summed into a single complex cosine-circuit
-    signal. Its phase gives cos(phi) on a bounded stationary cosine, plus a
-    unit-circle I/Q pair and a 5-minute price forecast (horizon = 20 bars).
-    Entries are timed by the phase quadrant (bottom/rise/top/fall).
+    LL frequency  = bin with most-negative real(contrib) at LL position
+    HH frequency  = bin with most-positive real(contrib) at HH position
+    Strongest bins summed into a complex cosine-circuit signal whose phase
+    gives cos(phi) (bounded stationary cosine), a unit-circle I/Q pair, and
+    a 5-minute price forecast (horizon = 20 bars).
+    Entries timed by phase quadrant (bottom / rise / top / fall).
 
-Volume confirmation:
-    Taker-buy delta (close >= open heuristic) must agree with the trade
-    direction. Either unusual volume (latest > 1.5x mean) OR a fresh flow
-    reversal in the last 3 bars must also confirm.
+  Volume confirmation: taker-buy delta must agree with direction; unusual
+    volume OR fresh 3-bar flow reversal also confirms. Uses buy_vol/sell_vol
+    from Kraken trade-side data when available.
 
-Dynamic TP/SL:
-    SL = max(forecast-adverse, ATR*1.5, swing-structure)
-    TP capped by the forecast peak (long) / trough (short), floored by
-    ATR*2 and by SL*payoff_min so the gross ratio is at least payoff_min.
-    Reject unless:
-        payoff_ratio          >= 1.5
-        payoff_after_fees     >= 1.2
-        estimated win prob     >  break-even prob
+  Dynamic TP/SL: SL = max(forecast-adverse, ATR*1.5, swing-structure); TP
+    capped by forecast peak/trough, floored by ATR*2 and SL*payoff_min.
+    Reject unless payoff_ratio >= 1.5, payoff_after_fees >= 1.2, win prob >
+    break-even.
 
-Trade management:
-    Break-even move once price is halfway to TP, trailing stop after BE,
-    TP shrinks as time-to-time-stop elapses, time stop at 15s..5min.
+  Trade management: BE move at half-TP, ATR-trailing stop after BE, TP
+    shrinks toward time-stop, time stop 15s..5min.
 
-ML:
-    Online logistic regression (SGD) over 12 features, plus optional GBDT.
-    Every raw signal that passes the cost gate is also opened as a shadow
-    trade. Outcomes feed the ML model. A trade is taken only when recent
-    shadow expectancy is positive and the meta-label probability (primary
-    prob + ML prob) clears break-even.
+  ML: online logistic regression (SGD) over 12 features, optional GBDT
+    (LightGBM or sklearn GBC fallback). Every raw signal that clears the
+    cost gate opens a shadow trade; outcomes train the ML. Live trade only
+    taken when recent shadow expectancy > 0 and meta-label probability
+    (primary + ML) clears break-even.
 
-Instant backtest:
-    On startup, the last 2880 15s bars (~12h) are replayed bar-by-bar so
-    shadow history and the ML model warm up before live signals fire.
+  Instant backtest: 12-hour replay (~2880 15s bars) runs in seconds on
+    startup to warm up the shadow history and ML before live signals fire.
 
-Forecast skill:
-    Rolling sign-accuracy and MAE of the 5-minute FFT forecast are tracked.
-
-New features from the paper (section 9):
-    - Hurst regime gate
-    - Multi-window phase agreement (100/250/500 windows)
-    - Order-book imbalance (Binance top-of-book)
-    - Maker-fill probability model
-    - Meta-labelling (primary prob + ML prob combined)
+  New features from the paper (section 9): Hurst regime gate, multi-window
+    phase agreement (100/250/500), order-book imbalance (Kraken top-of-book),
+    maker-fill probability model, meta-labelling.
 
 Default 25x leverage on KuCoin Futures. Paper-only by default; --live
-enables execution.
+enables execution. KuCoin is used purely for execution; Kraken Futures is
+the data feed.
 
 Usage:
-    python auto25x_fft.py --sim --plot
-    python auto25x_fft.py --symbol BTCUSDT
-    python auto25x_fft.py --symbol BTCUSDT --ext-max-age 120
-    python auto25x_fft.py --symbol BTCUSDT --live
+    python auto25x_fft.py --sim --plot                  # synthetic, with plot
+    python auto25x_fft.py                               # Kraken WS + REST, paper trading
+    python auto25x_fft.py --kraken-symbol PF_ETHUSD     # ETH perp
+    python auto25x_fft.py --ext-max-age 120             # 2h freshness gate
+    python auto25x_fft.py --live                        # KuCoin execution
+    python auto25x_fft.py --no-websocket                # poll /recent-trades instead of WS
 """
 
 # ============================================================================
@@ -95,6 +87,7 @@ import hashlib
 import argparse
 import datetime
 import traceback
+import threading
 from collections import deque
 
 import numpy as np
@@ -120,15 +113,22 @@ try:
 except ImportError:
     HAVE_LGB = False
 
+try:
+    import websocket
+    HAVE_WS = True
+except ImportError:
+    HAVE_WS = False
+
+
 # ============================================================================
 # ARGPARSE
 # ============================================================================
 def parse_args():
-    p = argparse.ArgumentParser(description="FFT Scalper 15s — KuCoin Futures Edition")
-    p.add_argument("--symbol", default="BTCUSDT",
-                   help="Binance spot symbol for the data feed (default BTCUSDT)")
+    p = argparse.ArgumentParser(description="FFT Scalper 15s — Kraken Futures data + KuCoin execution")
+    p.add_argument("--kraken-symbol", default="PF_XBTUSD",
+                   help="Kraken Futures symbol for the data feed (default PF_XBTUSD = BTC perp)")
     p.add_argument("--kucoin-symbol", default="XBTUSDTM",
-                   help="KuCoin futures contract (default XBTUSDTM)")
+                   help="KuCoin futures contract for execution (default XBTUSDTM)")
     p.add_argument("--leverage", type=int, default=25)
     p.add_argument("--window-15s", type=int, default=500,
                    help="FFT window in 15s bars (default 500)")
@@ -166,8 +166,14 @@ def parse_args():
                    help="Number of 15s bars for instant backtest replay (default 2880 = 12h)")
     p.add_argument("--no-backtest", action="store_true",
                    help="Skip the instant backtest on startup")
+    p.add_argument("--no-websocket", action="store_true",
+                   help="Poll /recent-trades REST instead of opening a WebSocket")
+    p.add_argument("--ws-reconnect-sec", type=float, default=5.0,
+                   help="WebSocket reconnect delay in seconds")
     p.add_argument("--min-balance", type=float, default=5.0,
                    help="Minimum USDT balance to take live trades")
+    p.add_argument("--warmup-sec", type=float, default=30.0,
+                   help="Wait at least N seconds for trade buffer to accumulate before first signal")
     return p.parse_args()
 
 
@@ -183,10 +189,13 @@ ML_MODEL_FILE = "fft_scalper_ml.npz"
 BACKTEST_FILE = "fft_scalper_backtest.json"
 SHADOW_FILE = "fft_scalper_shadow.json"
 
-BINANCE_BASE = "https://api.binance.com"
+KRAKEN_FUTURES_REST = "https://futures.kraken.com"
+KRAKEN_FUTURES_REST_CHARTS_PREFIX = "/api/charts/v1"
+KRAKEN_FUTURES_DERIV_PREFIX = "/derivatives/api/v3"
+KRAKEN_FUTURES_WS = "wss://futures.kraken.com/ws/v1"
 KUCOIN_FUTURES_BASE = "https://api-futures.kucoin.com"
 
-N_FEATURES = 12  # ML feature vector length (must match _build_features)
+N_FEATURES = 12
 
 
 def clean_trades_file():
@@ -197,7 +206,6 @@ def clean_trades_file():
         print(f"  [file] error cleaning {TRADES_LOG_FILE}: {e}")
 
 
-# Wipe leftover state files at startup
 _cleaned = []
 for _f in [TRADE_STATE_FILE, ANALYTICS_FILE]:
     try:
@@ -210,15 +218,16 @@ del _f
 gc.collect()
 
 clean_trades_file()
-print("FFT Scalper 15s (KuCoin Futures Edition) initialising...")
-print(f"  [config] symbol={ARGS.symbol} | kucoin={ARGS.kucoin_symbol} | "
-      f"lev={ARGS.leverage}x | sim={ARGS.sim} | live={ARGS.live} | ml={ARGS.ml}")
+print("FFT Scalper 15s (Kraken Futures data + KuCoin execution) initialising...")
+print(f"  [config] kraken={ARGS.kraken_symbol} | kucoin={ARGS.kucoin_symbol} | "
+      f"lev={ARGS.leverage}x | sim={ARGS.sim} | live={ARGS.live} | ml={ARGS.ml} | "
+      f"ws={'off' if ARGS.no_websocket else 'on'}")
 if _cleaned:
     print(f"  [cleanup] wiped: {', '.join(_cleaned)}")
 del _cleaned
 
 # ============================================================================
-# KUCOIN FUTURES REST CLIENT  (preserved from auto25x.py)
+# KUCOIN FUTURES REST CLIENT (preserved — execution only)
 # ============================================================================
 def _kucoin_sign(api_secret, timestamp, method, endpoint, body=""):
     msg = timestamp + method.upper() + endpoint + body
@@ -274,14 +283,6 @@ class KuCoinFuturesClient:
     def get_account_overview(self):
         return self.get("/api/v1/account-overview", {"currency": "USDT"})
 
-    def get_klines(self, symbol, granularity, start_ms=None, end_ms=None):
-        params = {"symbol": symbol, "granularity": granularity}
-        if start_ms:
-            params["from"] = start_ms
-        if end_ms:
-            params["to"] = end_ms
-        return self.get("/api/v1/kline/query", params).get("data", [])
-
     def get_ticker(self, symbol):
         return self.get("/api/v1/ticker", {"symbol": symbol})
 
@@ -304,7 +305,6 @@ class KuCoinFuturesClient:
         return self.post("/api/v1/orders", payload)
 
 
-# Try to connect KuCoin for execution (only if --live)
 KUCOIN_CLIENT = None
 KUCOIN_CONNECTED = False
 if ARGS.live and not ARGS.sim:
@@ -321,110 +321,361 @@ if ARGS.live and not ARGS.sim:
         print(f"  [WARN] KuCoin credentials not found ({e}); paper-only mode")
 
 # ============================================================================
-# BINANCE SPOT REST CLIENT  (data feed: 1s -> aggregate to 15s, and 1m backup)
+# KRAKEN FUTURES CLIENT (REST + WebSocket — data feed)
 # ============================================================================
-class BinanceClient:
-    def __init__(self, base=BINANCE_BASE):
-        self.base = base
+class KrakenFuturesClient:
+    """Kraken Futures REST + WebSocket client.
+
+    REST:
+      - GET /api/charts/v1/trade/{symbol}/{resolution}  -> historical OHLC
+        (resolutions: 1m, 5m, 15m, 30m, 1h, 4h, 12h, 1d; returns up to 2000 candles)
+      - GET /derivatives/api/v3/orderbook?symbol={symbol}  -> top of book
+      - GET /derivatives/api/v3/tickers?symbol={symbol}    -> last price, mark, etc.
+
+    WebSocket:
+      - wss://futures.kraken.com/ws/v1
+      - Subscribe: {"event":"subscribe","feed":"trade","product_ids":[symbol]}
+      - Trade msg: {feed:"trade", product_id, side, qty, price, time (ms), seq, uid, type}
+    """
+
+    def __init__(self, symbol):
+        self.symbol = symbol
         self.session = requests.Session()
+        self.trades = deque(maxlen=200000)        # raw trade buffer (TS, price, qty, side)
+        self.last_trade = None
+        self.ws = None
+        self.ws_thread = None
+        self.ws_connected = False
+        self.ws_stop = threading.Event()
+        self._last_1m_fetch = 0.0
+        self._cached_1m = []
+        self._last_ob_fetch = 0.0
+        self._cached_ob = None
 
-    def klines(self, symbol, interval, limit=1000, end_time=None):
-        params = {"symbol": symbol, "interval": interval, "limit": limit}
-        if end_time:
-            params["endTime"] = end_time
-        r = self.session.get(f"{self.base}/api/v3/klines", params=params, timeout=10)
-        r.raise_for_status()
-        return r.json()
+    # ---------- REST ----------
+    def get_candles_1m(self, limit=500):
+        """Historical 1m candles from Kraken Futures REST. Cached for 30s."""
+        now = time.time()
+        if now - self._last_1m_fetch < 30.0 and self._cached_1m:
+            return self._cached_1m[-limit:]
+        url = f"{KRAKEN_FUTURES_REST}{KRAKEN_FUTURES_REST_CHARTS_PREFIX}/trade/{self.symbol}/1m"
+        try:
+            r = self.session.get(url, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            candles = []
+            for c in data.get("candles", [])[-limit:]:
+                try:
+                    t_ms = int(c.get("time", 0))
+                    t = t_ms // 1000 if t_ms > 1e12 else int(t_ms)
+                    candles.append({
+                        "time": t,
+                        "open": float(c.get("open", 0)),
+                        "high": float(c.get("high", 0)),
+                        "low": float(c.get("low", 0)),
+                        "close": float(c.get("close", 0)),
+                        "volume": float(c.get("volume", 0) or 0),
+                    })
+                except (TypeError, ValueError):
+                    continue
+            self._cached_1m = candles
+            self._last_1m_fetch = now
+            return candles[-limit:]
+        except Exception as e:
+            print(f"  [kraken REST] /charts 1m error: {e}")
+            return self._cached_1m[-limit:] if self._cached_1m else []
 
-    def depth(self, symbol, limit=10):
-        r = self.session.get(f"{self.base}/api/v3/depth",
-                             params={"symbol": symbol, "limit": limit}, timeout=5)
-        r.raise_for_status()
-        return r.json()
+    def get_candles(self, resolution="1m", limit=500):
+        """Generic historical candle fetch. Resolution: 1m, 5m, 15m, 30m, 1h, ..."""
+        url = f"{KRAKEN_FUTURES_REST}{KRAKEN_FUTURES_REST_CHARTS_PREFIX}/trade/{self.symbol}/{resolution}"
+        try:
+            r = self.session.get(url, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            candles = []
+            for c in data.get("candles", [])[-limit:]:
+                try:
+                    t_ms = int(c.get("time", 0))
+                    t = t_ms // 1000 if t_ms > 1e12 else int(t_ms)
+                    candles.append({
+                        "time": t,
+                        "open": float(c.get("open", 0)),
+                        "high": float(c.get("high", 0)),
+                        "low": float(c.get("low", 0)),
+                        "close": float(c.get("close", 0)),
+                        "volume": float(c.get("volume", 0) or 0),
+                    })
+                except (TypeError, ValueError):
+                    continue
+            return candles[-limit:]
+        except Exception as e:
+            print(f"  [kraken REST] /charts {resolution} error: {e}")
+            return []
 
-    def ticker(self, symbol):
-        r = self.session.get(f"{self.base}/api/v3/ticker/price",
-                             params={"symbol": symbol}, timeout=5)
-        r.raise_for_status()
-        return float(r.json()["price"])
+    def get_orderbook(self):
+        """Top-of-book snapshot. Cached for 2s."""
+        now = time.time()
+        if now - self._last_ob_fetch < 2.0 and self._cached_ob is not None:
+            return self._cached_ob
+        url = f"{KRAKEN_FUTURES_REST}{KRAKEN_FUTURES_DERIV_PREFIX}/orderbook"
+        try:
+            r = self.session.get(url, params={"symbol": self.symbol}, timeout=5)
+            r.raise_for_status()
+            ob = r.json().get("orderBook", {})
+            self._cached_ob = ob
+            self._last_ob_fetch = now
+            return ob
+        except Exception:
+            return self._cached_ob if self._cached_ob is not None else {"bids": [], "asks": []}
 
+    def get_ticker(self):
+        url = f"{KRAKEN_FUTURES_REST}{KRAKEN_FUTURES_DERIV_PREFIX}/tickers"
+        try:
+            r = self.session.get(url, params={"symbol": self.symbol}, timeout=5)
+            r.raise_for_status()
+            ts = r.json().get("tickers", [])
+            return ts[0] if ts else {}
+        except Exception:
+            return {}
 
-BINANCE = BinanceClient()
+    def get_last_price(self):
+        t = self.get_ticker()
+        try:
+            return float(t.get("last", 0))
+        except Exception:
+            return 0.0
 
-# ============================================================================
-# DATA FETCHERS
-# ============================================================================
-def fetch_binance_klines(symbol, interval, total):
-    """Paginate Binance backwards to fetch up to `total` candles."""
-    candles = []
-    end_time = None
-    while len(candles) < total:
-        batch = BINANCE.klines(symbol, interval, limit=1000, end_time=end_time)
-        if not batch:
-            break
-        new = []
-        for k in batch:
+    # ---------- WebSocket ----------
+    def connect_websocket(self):
+        if not HAVE_WS:
+            print("  [kraken ws] websocket-client not installed; will poll /recent-trades instead")
+            return False
+        if self.ws_thread and self.ws_thread.is_alive():
+            return True
+
+        def on_open(ws):
+            sub = {"event": "subscribe", "feed": "trade", "product_ids": [self.symbol]}
+            ws.send(json.dumps(sub))
+            self.ws_connected = True
+            print(f"  [kraken ws] subscribed to trade feed for {self.symbol}")
+
+        def on_message(ws, message):
             try:
-                new.append({
-                    "time": int(k[0]) // 1000,
-                    "open": float(k[1]), "high": float(k[2]),
-                    "low": float(k[3]), "close": float(k[4]),
-                    "volume": float(k[5]),
+                msg = json.loads(message)
+                if msg.get("feed") == "trade" and "price" in msg:
+                    t_ms = int(msg.get("time", 0))
+                    t_sec = t_ms / 1000.0 if t_ms > 1e12 else float(t_ms)
+                    trade = {
+                        "time": float(t_sec),
+                        "price": float(msg["price"]),
+                        "size": float(msg.get("qty", 0)),
+                        "side": msg.get("side", "buy"),
+                    }
+                    self.trades.append(trade)
+                    self.last_trade = trade
+            except Exception:
+                pass
+
+        def on_error(ws, error):
+            self.ws_connected = False
+            print(f"  [kraken ws] error: {error}")
+
+        def on_close(ws, *args):
+            self.ws_connected = False
+            if not self.ws_stop.is_set():
+                print(f"  [kraken ws] closed; reconnecting in {ARGS.ws_reconnect_sec}s...")
+                time.sleep(ARGS.ws_reconnect_sec)
+                if not self.ws_stop.is_set():
+                    self.connect_websocket()
+
+        self.ws_stop.clear()
+        self.ws = websocket.WebSocketApp(
+            KRAKEN_FUTURES_WS,
+            on_open=on_open,
+            on_message=on_message,
+            on_error=on_error,
+            on_close=on_close,
+        )
+        self.ws_thread = threading.Thread(target=self.ws.run_forever, daemon=True)
+        self.ws_thread.start()
+        return True
+
+    def disconnect_websocket(self):
+        self.ws_stop.set()
+        if self.ws:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+
+    def poll_recent_trades_rest(self):
+        """Fallback when WebSocket is unavailable: poll Kraken recent-trades REST.
+        Note: Kraken Futures doesn't expose a public recent-trades REST endpoint
+        in v3, so we use the ticker's last price as a synthetic trade tick.
+        This is much weaker than the WS trade feed but keeps the buffer moving.
+        """
+        t = self.get_ticker()
+        try:
+            last = float(t.get("last", 0))
+            ts_str = t.get("lastTime", "")
+            if last > 0 and ts_str:
+                # Parse ISO 8601 timestamp
+                dt = datetime.datetime.fromisoformat(
+                    ts_str.replace("Z", "+00:00")).timestamp()
+                # Side unknown — infer from last vs mark
+                mark = float(t.get("markPrice", last))
+                side = "buy" if last >= mark else "sell"
+                size = float(t.get("lastSize", 0.001) or 0.001)
+                trade = {"time": float(dt), "price": last, "size": size, "side": side}
+                self.trades.append(trade)
+                self.last_trade = trade
+        except Exception:
+            pass
+
+    # ---------- 15s aggregation ----------
+    def aggregate_15s(self, total_bars=500):
+        """Aggregate buffered trades into 15-second candles aligned to a 15s grid.
+        Returns list of candles sorted by time. Missing buckets are forward-filled
+        with zero volume and the previous close."""
+        if len(self.trades) < 2:
+            return []
+        now = time.time()
+        cutoff = now - (total_bars * 15 + 60)
+        trades = [t for t in self.trades if t["time"] >= cutoff]
+        if not trades:
+            return []
+
+        buckets = {}
+        for t in trades:
+            b = int(t["time"] // 15) * 15
+            if b not in buckets:
+                buckets[b] = {
+                    "time": b,
+                    "open": t["price"], "high": t["price"],
+                    "low": t["price"], "close": t["price"],
+                    "volume": t["size"],
+                    "buy_vol": t["size"] if t["side"] == "buy" else 0.0,
+                    "sell_vol": t["size"] if t["side"] == "sell" else 0.0,
+                }
+            else:
+                c = buckets[b]
+                c["high"] = max(c["high"], t["price"])
+                c["low"] = min(c["low"], t["price"])
+                c["close"] = t["price"]
+                c["volume"] += t["size"]
+                if t["side"] == "buy":
+                    c["buy_vol"] += t["size"]
+                else:
+                    c["sell_vol"] += t["size"]
+
+        sorted_b = sorted(buckets.keys())
+        if not sorted_b:
+            return []
+        out = []
+        current = sorted_b[0]
+        end = sorted_b[-1]
+        last_close = buckets[current]["close"]
+        while current <= end:
+            if current in buckets:
+                out.append(buckets[current])
+                last_close = buckets[current]["close"]
+            else:
+                out.append({
+                    "time": current, "open": last_close, "high": last_close,
+                    "low": last_close, "close": last_close,
+                    "volume": 0.0, "buy_vol": 0.0, "sell_vol": 0.0,
                 })
-            except (IndexError, TypeError, ValueError):
-                continue
-        if end_time is None:
-            candles = new
-        else:
-            candles = new + candles  # prepend older
-        end_time = int(batch[0][0]) - 1
-        if len(batch) < 1000:
-            break
-    seen = {}
-    for c in candles:
-        seen[c["time"]] = c
-    candles = sorted(seen.values(), key=lambda x: x["time"])
-    return candles
+            current += 15
+        # Drop the most recent (incomplete) bucket
+        if out and (now - out[-1]["time"]) < 15:
+            out = out[:-1]
+        return out[-total_bars:]
 
 
-def fetch_15s_candles(symbol, total):
-    """Aggregate Binance 1s candles into 15s candles aligned to a 15s grid."""
-    total_1s = total * 15
-    if total_1s > 15000:
-        total_1s = 15000
-        total = total_1s // 15
-    one_sec = fetch_binance_klines(symbol, "1s", total_1s)
-    if len(one_sec) < 15:
+# ============================================================================
+# DATA FETCHERS (Kraken-based, with synthetic fallback)
+# ============================================================================
+def resample_1m_to_15s(candles_1m, factor=4):
+    """Linearly interpolate 1m closes to 15s resolution (fallback for FFT warmup
+    when no native 15s history is available)."""
+    if not candles_1m:
         return []
-    # Align to first bar whose time is a multiple of 15
-    base_idx = 0
-    for i, c in enumerate(one_sec):
-        if c["time"] % 15 == 0:
-            base_idx = i
-            break
-    aligned = one_sec[base_idx:]
     out = []
-    for i in range(0, len(aligned) - 14, 15):
-        group = aligned[i:i + 15]
-        if len(group) < 15:
-            break
-        out.append({
-            "time": group[0]["time"],
-            "open": group[0]["open"],
-            "high": max(c["high"] for c in group),
-            "low": min(c["low"] for c in group),
-            "close": group[-1]["close"],
-            "volume": sum(c["volume"] for c in group),
-        })
-    return out[-total:]
+    for i, c in enumerate(candles_1m):
+        base_time = c["time"]
+        next_close = candles_1m[i + 1]["close"] if i + 1 < len(candles_1m) else c["close"]
+        # Distribute the 1m volume evenly across the 4 sub-bars
+        vol_per = c["volume"] / factor if factor > 0 else c["volume"]
+        for j in range(factor):
+            t = base_time + j * 15
+            alpha = j / factor
+            interp_close = c["close"] * (1 - alpha) + next_close * alpha
+            interp_open = c["open"] if j == 0 else (c["close"] * (1 - (j - 1) / factor) + next_close * ((j - 1) / factor))
+            out.append({
+                "time": t,
+                "open": interp_open,
+                "high": max(c["high"], interp_close),
+                "low": min(c["low"], interp_close),
+                "close": interp_close,
+                "volume": vol_per,
+                "buy_vol": 0.0,
+                "sell_vol": 0.0,
+                "synthetic": True,
+            })
+    return out
 
 
-def fetch_1m_candles(symbol, total):
-    return fetch_binance_klines(symbol, "1m", total)[-total:]
+def fetch_1m_candles(kraken, total):
+    """Historical 1m candles via Kraken Futures REST."""
+    candles = kraken.get_candles_1m(limit=total + 20)
+    return candles[-total:] if candles else []
+
+
+def fetch_15s_candles(kraken, total):
+    """15s candles: native (from WS trade buffer) where available, padded with
+    resampled 1m candles so the FFT window is always full."""
+    native = kraken.aggregate_15s(total_bars=total)
+    if len(native) >= total:
+        return native[-total:]
+    # Not enough native 15s data — pad with resampled 1m
+    candles_1m = kraken.get_candles_1m(limit=max(total // 4 + 20, 150))
+    resampled = resample_1m_to_15s(candles_1m)
+    if not resampled:
+        return native[-total:] if native else []
+    if not native:
+        return resampled[-total:]
+    # Merge: keep resampled bars older than the oldest native bar; use native
+    # bars for everything else; append any native bars newer than resampled.
+    oldest_native_time = min(c["time"] for c in native)
+    max_resampled_time = max(c["time"] for c in resampled)
+    merged = [c for c in resampled if c["time"] < oldest_native_time]
+    # Add a single bridging bar if there's a gap
+    if merged and merged[-1]["time"] + 15 < oldest_native_time:
+        # Forward fill from merged[-1].close to native[0].open
+        gap_start = merged[-1]["time"] + 15
+        gap_end = oldest_native_time - 15
+        cur = gap_start
+        last_close = merged[-1]["close"]
+        while cur <= gap_end:
+            merged.append({
+                "time": cur, "open": last_close, "high": last_close,
+                "low": last_close, "close": last_close,
+                "volume": 0.0, "buy_vol": 0.0, "sell_vol": 0.0,
+                "synthetic": True,
+            })
+            cur += 15
+    # Add native bars (sorted)
+    merged.extend(sorted(native, key=lambda x: x["time"]))
+    # Also include any resampled bars newer than the newest native (rare)
+    if max_resampled_time > max(c["time"] for c in native):
+        for c in resampled:
+            if c["time"] > max(n["time"] for n in native):
+                merged.append(c)
+    return merged[-total:]
 
 
 def synthetic_candles(n, start_price=100.0, vol=0.001, drift=0.0, seed=42, period_sec=1):
-    """Generate synthetic OHLC with a random walk + a slow sine cycle."""
+    """Generate synthetic OHLC with a random walk + slow + fast sine cycles."""
     rng = np.random.default_rng(seed)
     prices = [start_price]
     for i in range(n - 1):
@@ -438,9 +689,11 @@ def synthetic_candles(n, start_price=100.0, vol=0.001, drift=0.0, seed=42, perio
         h = max(o, c) * (1.0 + abs(rng.normal(0, vol * 0.1)))
         l = min(o, c) * (1.0 - abs(rng.normal(0, vol * 0.1)))
         v = rng.uniform(0.5, 2.0)
+        buy_v = v * (0.5 + rng.uniform(-0.2, 0.2))
         candles.append({"time": base_time + i * period_sec,
                         "open": float(o), "high": float(h), "low": float(l),
-                        "close": float(c), "volume": float(v)})
+                        "close": float(c), "volume": float(v),
+                        "buy_vol": float(buy_v), "sell_vol": float(v - buy_v)})
     return candles
 
 
@@ -449,10 +702,8 @@ def synthetic_candles(n, start_price=100.0, vol=0.001, drift=0.0, seed=42, perio
 # ============================================================================
 def analyze_1m_backup(candles_1m, ext_max_age=None):
     """Global argmin vs argmax of last 500 1m closes.
-
     LL (argmin) more recent than HH (argmax) -> UP cycle + LONG bias.
     HH (argmax) more recent than LL (argmin) -> DROP cycle + SHORT bias.
-    Returns dict or None if rejected (insufficient data / tie / stale extreme).
     """
     if not candles_1m or len(candles_1m) < 50:
         return None
@@ -470,11 +721,11 @@ def analyze_1m_backup(candles_1m, ext_max_age=None):
             return None
 
     if bars_ago_min < bars_ago_max:
-        direction = "long"   # LL is later -> UP cycle
+        direction = "long"
     elif bars_ago_max < bars_ago_min:
-        direction = "short"  # HH is later -> DROP cycle
+        direction = "short"
     else:
-        return None  # tie
+        return None
 
     strength = abs(argmin_idx - argmax_idx) / max(1, n - 1)
 
@@ -506,18 +757,12 @@ def analyze_1m_backup(candles_1m, ext_max_age=None):
 # ============================================================================
 def analyze_15s_fft(candles_15s, top_bins=4, horizon=20):
     """FFT of last 500 detrended 15s log-prices.
-
-    For every frequency bin k we compute its complex contribution at the
-    window's LL position (argmin) and HH position (argmax):
+    Per-bin contribution at LL and HH positions:
         contrib(k, t) = spectrum[k] * exp(2*pi*i*k*t/N) / N
-    LL frequency  = bin with the most-negative real(contrib(k, t_LL))  -> drives price DOWN at LL
-    HH frequency  = bin with the most-positive real(contrib(k, t_HH))  -> drives price UP  at HH
-
-    Strongest bins are summed into a complex cosine-circuit signal whose
-    phase gives cos(phi) on a bounded stationary cosine, plus a unit-circle
-    I/Q pair and a 5-minute (horizon bars) price forecast.
-
-    Returns dict or None if insufficient data.
+    LL frequency  = bin with most-negative real(contrib) at LL position
+    HH frequency  = bin with most-positive real(contrib) at HH position
+    Strongest bins summed into a complex cosine-circuit signal whose phase
+    gives cos(phi), an I/Q unit-circle pair, and a 5-minute price forecast.
     """
     if not candles_15s or len(candles_15s) < 64:
         return None
@@ -526,46 +771,36 @@ def analyze_15s_fft(candles_15s, top_bins=4, horizon=20):
     closes = np.array([c["close"] for c in window], dtype=float)
     n = len(closes)
 
-    # Detrend in log domain (remove DC)
     log_p = np.log(closes)
     mean_log = float(np.mean(log_p))
     log_dev = log_p - mean_log
 
-    # Hanning window to reduce spectral leakage
     w = np.hanning(n)
     signal = log_dev * w
 
-    # FFT
     spectrum = fft(signal)
     freqs = fftfreq(n)
 
-    # LL and HH positions in the window
     argmin_idx = int(np.argmin(closes))
     argmax_idx = int(np.argmax(closes))
 
-    # Per-bin contribution at LL and HH positions
     k_arr = np.arange(n)
     contrib_at_LL = spectrum * np.exp(2j * np.pi * k_arr * argmin_idx / n) / n
     contrib_at_HH = spectrum * np.exp(2j * np.pi * k_arr * argmax_idx / n) / n
     real_at_LL = np.real(contrib_at_LL).copy()
     real_at_HH = np.real(contrib_at_HH).copy()
-    real_at_LL[0] = 0.0   # skip DC
+    real_at_LL[0] = 0.0
     real_at_HH[0] = 0.0
 
-    # LL frequency = most negative real contribution at LL
     ll_bin = int(np.argmin(real_at_LL))
     ll_strength = float(real_at_LL[ll_bin])
-
-    # HH frequency = most positive real contribution at HH
     hh_bin = int(np.argmax(real_at_HH))
     hh_strength = float(real_at_HH[hh_bin])
 
-    # Top magnitude bins for the cosine circuit (skip DC)
     magnitudes = np.abs(spectrum).copy()
     magnitudes[0] = 0.0
     top_bins_idx = np.argsort(magnitudes)[-top_bins:]
 
-    # Build cosine circuit: sum of top-bin contributions over the window
     t_arr = np.arange(n)
     complex_signal = np.zeros(n, dtype=complex)
     for k_idx in top_bins_idx:
@@ -577,7 +812,6 @@ def analyze_15s_fft(candles_15s, top_bins=4, horizon=20):
     i_comp = float(np.real(current_complex))
     q_comp = float(np.imag(current_complex))
 
-    # 5-minute forecast (horizon bars ahead)
     future_t = np.arange(n, n + horizon)
     forecast_complex = np.zeros(horizon, dtype=complex)
     for k_idx in top_bins_idx:
@@ -585,7 +819,6 @@ def analyze_15s_fft(candles_15s, top_bins=4, horizon=20):
 
     forecast_log = mean_log + np.real(forecast_complex)
     forecast_prices = np.exp(forecast_log)
-    # Anchor: scale so forecast_prices[0] == closes[-1] (continuity)
     if forecast_prices[0] > 0:
         scale = closes[-1] / forecast_prices[0]
         forecast_prices = forecast_prices * scale
@@ -602,7 +835,6 @@ def analyze_15s_fft(candles_15s, top_bins=4, horizon=20):
     else:
         forecast_direction = None
 
-    # Phase quadrant timing
     if -math.pi / 2 <= phase < 0:
         phase_zone = "bottom"
     elif 0 <= phase < math.pi / 2:
@@ -648,18 +880,26 @@ def analyze_15s_fft(candles_15s, top_bins=4, horizon=20):
 
 
 # ============================================================================
-# VOLUME CONFIRMATION
+# VOLUME CONFIRMATION (uses native buy_vol/sell_vol when available)
 # ============================================================================
 def confirm_volume(candles, direction, lookback=20):
-    """Taker-buy delta must agree with the trade direction.
-    Plus unusual volume OR a fresh flow reversal in the last 3 bars.
+    """Taker-buy delta must agree with direction; unusual volume OR fresh
+    3-bar flow reversal also confirms. Uses buy_vol/sell_vol from trade-side
+    data when present (Kraken WS), else falls back to close>=open heuristic.
     """
     if not candles or len(candles) < lookback:
         return False, {"reason": "insufficient_data"}
 
     recent = candles[-lookback:]
-    buy_vol = sum(c["volume"] for c in recent if c["close"] >= c["open"])
-    sell_vol = sum(c["volume"] for c in recent if c["close"] < c["open"])
+    has_side = all("buy_vol" in c and "sell_vol" in c for c in recent)
+
+    if has_side:
+        buy_vol = sum(c["buy_vol"] for c in recent)
+        sell_vol = sum(c["sell_vol"] for c in recent)
+    else:
+        buy_vol = sum(c["volume"] for c in recent if c["close"] >= c["open"])
+        sell_vol = sum(c["volume"] for c in recent if c["close"] < c["open"])
+
     total_vol = buy_vol + sell_vol
     delta = buy_vol - sell_vol
 
@@ -674,6 +914,7 @@ def confirm_volume(candles, direction, lookback=20):
             "delta": float(delta),
             "buy_vol": float(buy_vol),
             "sell_vol": float(sell_vol),
+            "side_native": has_side,
         }
 
     vols = np.array([c["volume"] for c in recent], dtype=float)
@@ -684,7 +925,10 @@ def confirm_volume(candles, direction, lookback=20):
     deltas = []
     for i in range(-3, 0):
         c = recent[i]
-        d = c["volume"] if c["close"] >= c["open"] else -c["volume"]
+        if has_side:
+            d = c.get("buy_vol", 0) - c.get("sell_vol", 0)
+        else:
+            d = c["volume"] if c["close"] >= c["open"] else -c["volume"]
         deltas.append(d)
 
     reversal = False
@@ -705,6 +949,7 @@ def confirm_volume(candles, direction, lookback=20):
         "unusual": unusual,
         "reversal": reversal,
         "confirmed": confirmed,
+        "side_native": has_side,
     }
 
 
@@ -735,10 +980,9 @@ def compute_swing_extremes(candles, lookback=20):
 
 
 # ============================================================================
-# NEW FEATURES (Hurst, multi-window phase, OB imbalance, maker-fill, meta-label)
+# NEW FEATURES (Hurst, multi-window phase, Kraken OB imbalance, maker-fill, meta-label)
 # ============================================================================
 def compute_hurst(prices, max_lag=20):
-    """Hurst exponent: >0.5 trending, <0.5 mean-reverting, ~0.5 random walk."""
     prices = np.asarray(prices, dtype=float)
     if len(prices) < max_lag * 2:
         return 0.5
@@ -761,7 +1005,6 @@ def compute_hurst(prices, max_lag=20):
 
 
 def multi_window_phase(candles_15s, windows=(100, 250, 500)):
-    """Compute FFT phase across multiple window sizes; agreement = resultant length R."""
     phases = []
     for w in windows:
         if len(candles_15s) >= w:
@@ -775,11 +1018,14 @@ def multi_window_phase(candles_15s, windows=(100, 250, 500)):
     return R, R > 0.7, phases
 
 
-def order_book_imbalance(symbol):
+def order_book_imbalance_kraken(kraken):
     try:
-        d = BINANCE.depth(symbol, limit=10)
-        bid_vol = sum(float(b[1]) for b in d.get("bids", []))
-        ask_vol = sum(float(a[1]) for a in d.get("asks", []))
+        ob = kraken.get_orderbook()
+        bids = ob.get("bids", [])[:10]
+        asks = ob.get("asks", [])[:10]
+        # Format: [[price, size], ...]
+        bid_vol = sum(float(b[1]) for b in bids if len(b) >= 2)
+        ask_vol = sum(float(a[1]) for a in asks if len(a) >= 2)
         total = bid_vol + ask_vol
         if total == 0:
             return 0.0
@@ -789,7 +1035,6 @@ def order_book_imbalance(symbol):
 
 
 def maker_fill_probability(spread_bps, volatility):
-    """Heuristic: maker fills more reliably when spread is tight and vol is low."""
     if spread_bps <= 0 or volatility <= 0:
         return 0.5
     p = math.exp(-spread_bps / 10.0) * (1.0 - min(0.5, volatility))
@@ -797,7 +1042,6 @@ def maker_fill_probability(spread_bps, volatility):
 
 
 def meta_label(primary_prob, ml_prob, w_primary=0.6, w_ml=0.4):
-    """Combine primary signal probability with ML probability for go/no-go."""
     return float(w_primary * primary_prob + w_ml * ml_prob)
 
 
@@ -809,11 +1053,6 @@ def calculate_dynamic_tp_sl(entry_price, direction, atr, swing_high, swing_low,
                             fee_per_side, leverage,
                             payoff_min=1.5, payoff_after_fees_min=1.2,
                             atr_mult_sl=1.5, atr_mult_tp=2.0):
-    """SL = max(forecast-adverse, ATR*1.5, swing-structure).
-    TP capped by forecast peak (long) / trough (short), floored by ATR*2 and
-    by SL*payoff_min so gross ratio is at least payoff_min.
-    Reject unless payoff_ratio >= payoff_min AND payoff_after_fees >= payoff_after_fees_min.
-    """
     if atr <= 0 or swing_high is None or swing_low is None:
         return False, {"reason": "missing_inputs"}
 
@@ -823,7 +1062,6 @@ def calculate_dynamic_tp_sl(entry_price, direction, atr, swing_high, swing_low,
         swing_stop_dist = entry_price - swing_low
         sl_dist = max(forecast_adverse, atr_stop_dist, swing_stop_dist)
         sl_price = entry_price - sl_dist
-
         tp_forecast_dist = forecast_peak - entry_price
         tp_atr_dist = atr_mult_tp * atr
         tp_dist = min(tp_forecast_dist, max(tp_atr_dist, sl_dist * payoff_min))
@@ -834,7 +1072,6 @@ def calculate_dynamic_tp_sl(entry_price, direction, atr, swing_high, swing_low,
         swing_stop_dist = swing_high - entry_price
         sl_dist = max(forecast_adverse, atr_stop_dist, swing_stop_dist)
         sl_price = entry_price + sl_dist
-
         tp_forecast_dist = entry_price - forecast_trough
         tp_atr_dist = atr_mult_tp * atr
         tp_dist = min(tp_forecast_dist, max(tp_atr_dist, sl_dist * payoff_min))
@@ -992,10 +1229,6 @@ class GBDTModel:
 # SHADOW ENGINE
 # ============================================================================
 class ShadowEngine:
-    """Every raw signal that passes the cost gate is also simulated as a
-    shadow trade. Outcomes feed the ML model and gate the live trade via
-    recent expectancy."""
-
     def __init__(self, max_trades=2000, min_for_expectancy=20):
         self.trades = deque(maxlen=max_trades)
         self.min_for_expectancy = min_for_expectancy
@@ -1064,22 +1297,10 @@ class ShadowEngine:
         wins = sum(1 for t in ts if t["win"])
         return wins / len(ts)
 
-    def features_and_labels(self):
-        if not self.trades:
-            return np.empty((0, N_FEATURES)), np.empty(0)
-        rows = [t for t in self.trades if t.get("features") is not None]
-        if not rows:
-            return np.empty((0, N_FEATURES)), np.empty(0)
-        X = np.array([t["features"] for t in rows], dtype=float)
-        y = np.array([1 if t["win"] else 0 for t in rows], dtype=int)
-        return X, y
-
     def save(self, path):
         try:
-            trades_serial = [{k: v for k, v in t.items() if k != "features"} | {"features": t.get("features")}
-                              for t in self.trades]
             with open(path, "w") as f:
-                json.dump({"trades": trades_serial[-500:]}, f)
+                json.dump({"trades": list(self.trades)[-500:]}, f)
         except Exception:
             pass
 
@@ -1100,8 +1321,6 @@ class ShadowEngine:
 # FORECAST SKILL TRACKER
 # ============================================================================
 class ForecastSkill:
-    """Track rolling sign-accuracy and MAE of the 5-minute FFT forecast."""
-
     def __init__(self, max_obs=200):
         self.obs = deque(maxlen=max_obs)
 
@@ -1128,8 +1347,9 @@ class ForecastSkill:
 # SIGNAL ENGINE (orchestrator)
 # ============================================================================
 class SignalEngine:
-    def __init__(self, args):
+    def __init__(self, args, kraken=None):
         self.args = args
+        self.kraken = kraken
         self.shadow = ShadowEngine(max_trades=2000, min_for_expectancy=20)
         self.forecast_skill = ForecastSkill(max_obs=200)
 
@@ -1158,9 +1378,6 @@ class SignalEngine:
         if fft_res is None or backup_1m is None:
             return None
         last = fft_res["last_close"]
-        swing_pos = 0.5
-        if swing_high is not None and swing_low is not None and swing_high > swing_low:
-            swing_pos = (last - swing_low) / (swing_high - swing_low)
         f = np.array([
             fft_res["cos_phi"],
             fft_res["i_comp"],
@@ -1181,46 +1398,35 @@ class SignalEngine:
         return f
 
     def evaluate(self, candles_15s, candles_1m):
-        # 1m backup
         backup_1m = analyze_1m_backup(candles_1m, ext_max_age=self.args.ext_max_age)
         if backup_1m is None:
             return {"bias": None, "reason": "1m_backup_rejected"}
 
-        # 15s FFT + cosine circuit
         fft_res = analyze_15s_fft(candles_15s, top_bins=self.args.top_bins, horizon=self.args.horizon)
         if fft_res is None:
             return {"bias": None, "reason": "fft_insufficient_data"}
 
         direction = backup_1m["direction"]
-
-        # Phase agreement
         phase_ok = fft_res["phase_agrees"](direction)
-
-        # Multi-window phase agreement
         mw_agreement, mw_agree, _ = multi_window_phase(candles_15s)
-
-        # Volume confirmation
         vol_ok, vol_info = confirm_volume(candles_15s, direction)
-
-        # ATR / swing
         atr = compute_atr(candles_15s, period=14)
         swing_high, swing_low = compute_swing_extremes(candles_15s, lookback=20)
 
-        # OB imbalance
-        try:
-            ob_imb = order_book_imbalance(self.args.symbol)
-        except Exception:
+        if self.kraken is not None:
+            try:
+                ob_imb = order_book_imbalance_kraken(self.kraken)
+            except Exception:
+                ob_imb = 0.0
+        else:
             ob_imb = 0.0
 
-        # Hurst regime
         closes_15s = [c["close"] for c in candles_15s[-500:]]
         hurst = compute_hurst(closes_15s)
 
-        # Features for ML
         features = self._build_features(fft_res, backup_1m, vol_info, atr, swing_high,
                                         swing_low, ob_imb, hurst, mw_agreement)
 
-        # Dynamic TP/SL with cost gates
         last_price = fft_res["last_close"]
         cost_ok, cost_metrics = calculate_dynamic_tp_sl(
             entry_price=last_price,
@@ -1236,13 +1442,11 @@ class SignalEngine:
             payoff_after_fees_min=self.args.payoff_after_fees_min,
         )
 
-        # ML probability
         if self.ml is not None and features is not None:
             ml_prob = float(self.ml.predict_proba(features.reshape(1, -1))[0])
         else:
             ml_prob = 0.5
 
-        # Primary probability (heuristic combination)
         primary_prob = 0.5
         if phase_ok:
             primary_prob += 0.10
@@ -1256,7 +1460,7 @@ class SignalEngine:
             primary_prob += 0.05
         if hurst < 0.4:
             if fft_res["phase_zone"] in ("bottom", "top"):
-                primary_prob += 0.05  # mean-revert at extremes
+                primary_prob += 0.05
         elif hurst > 0.6:
             if direction == "long" and fft_res["phase_zone"] == "rise":
                 primary_prob += 0.05
@@ -1264,13 +1468,8 @@ class SignalEngine:
                 primary_prob += 0.05
         primary_prob = float(np.clip(primary_prob, 0.05, 0.95))
 
-        # Meta-label
         meta_prob = meta_label(primary_prob, ml_prob)
-
-        # Break-even probability
         p_be = cost_metrics.get("break_even_prob", 1.0) if cost_ok else 1.0
-
-        # Shadow expectancy gate (None = insufficient data, treat as pass)
         shadow_exp = self.shadow.expectancy(recent=50)
         shadow_ok = (shadow_exp is None) or (shadow_exp > 0.0)
 
@@ -1299,7 +1498,6 @@ class SignalEngine:
         elif not shadow_ok:
             self.n_rejected_shadow += 1
 
-        # Open a shadow trade for every raw signal that has valid TP/SL
         if features is not None and cost_ok:
             self.shadow.open_shadow(
                 entry_price=last_price,
@@ -1311,7 +1509,6 @@ class SignalEngine:
                 time_stop_sec=self.args.time_stop_sec,
             )
 
-        # Forecast skill: check the previous forecast against the current price
         if self.last_forecast is not None and self.last_forecast_entry_price is not None \
                 and self.last_forecast_ts is not None:
             if time.time() - self.last_forecast_ts >= self.args.horizon * 15:
@@ -1392,8 +1589,7 @@ class SignalEngine:
 # INSTANT BACKTEST (12-hour replay)
 # ============================================================================
 def instant_backtest(engine, candles_15s_full, candles_1m_full, verbose=True):
-    """Replay the last N 15s bars and simulate shadow trades to warm up ML."""
-    n_bars = min(len(candles_15s_full), ARGS.backtest_bins if False else ARGS.backtest_bars)
+    n_bars = min(len(candles_15s_full), ARGS.backtest_bars)
     if n_bars < 500:
         if verbose:
             print(f"  [backtest] only {n_bars} bars available, need >= 500, skipping")
@@ -1407,13 +1603,11 @@ def instant_backtest(engine, candles_15s_full, candles_1m_full, verbose=True):
     n_signals = 0
     n_taken = 0
 
-    # Index 1m candles by time for quick lookup
     candles_1m_sorted = sorted(candles_1m_full, key=lambda c: c["time"])
 
     for i in range(500, n_bars):
         sub_15s = candles_15s_full[:i + 1]
         end_time = sub_15s[-1]["time"]
-        # binary search for the last 1m bar with time <= end_time
         lo, hi = 0, len(candles_1m_sorted)
         while lo < hi:
             mid = (lo + hi) // 2
@@ -1437,7 +1631,6 @@ def instant_backtest(engine, candles_15s_full, candles_1m_full, verbose=True):
         current_price = sub_15s[-1]["close"]
         engine.update_shadows(current_price)
 
-    # Close remaining shadows at the last price
     last_price = candles_15s_full[-1]["close"]
     engine.update_shadows(last_price)
 
@@ -1480,7 +1673,7 @@ def instant_backtest(engine, candles_15s_full, candles_1m_full, verbose=True):
 
 
 # ============================================================================
-# STATE / JOURNALING (preserved + extended)
+# STATE / JOURNALING
 # ============================================================================
 def save_trade_state(state):
     try:
@@ -1522,7 +1715,8 @@ def write_trade_to_journal(trade_result):
             f"NET ROE: {trade_result.get('roe', 0):+.2f}%\n"
             f"REASON: {trade_result.get('reason', 'N/A')}\n"
             f"LEVERAGE: {ARGS.leverage}x\n"
-            f"STRATEGY: 15s FFT + 1m argmin/argmax backup\n{'='*60}\n\n")
+            f"DATA: Kraken Futures {ARGS.kraken_symbol}\n"
+            f"STRATEGY: 15s FFT (WS) + 1m argmin/argmax backup (REST)\n{'='*60}\n\n")
     try:
         with open(TRADES_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line)
@@ -1531,7 +1725,7 @@ def write_trade_to_journal(trade_result):
 
 
 # ============================================================================
-# ORDER EXECUTION (preserved from auto25x.py, adapted)
+# KUCOIN EXECUTION
 # ============================================================================
 def get_account_balance():
     if not KUCOIN_CONNECTED:
@@ -1599,7 +1793,6 @@ def get_position_info(symbol):
 # ============================================================================
 def manage_open_trade(entry_price, current_price, side, tp_price, sl_price,
                       time_stop_sec, entry_ts, now_ts, be_triggered, trail_atr):
-    """Returns (closed, reason, new_tp, new_sl, new_be)."""
     age = now_ts - entry_ts
     if age >= time_stop_sec and age >= ARGS.min_trade_sec:
         return True, "TIME_STOP", tp_price, sl_price, be_triggered
@@ -1677,7 +1870,7 @@ def print_conditions(sig):
     print(f"     Last close: {f['last_close']:.4f}  Forecast 5m: {f['forecast_price_end']:.4f}  ({f['forecast_direction']})")
     print(f"     Forecast peak={f['forecast_peak']:.4f}  trough={f['forecast_trough']:.4f}")
 
-    print(f"  Volume confirmation")
+    print(f"  Volume confirmation ({'native side' if v.get('side_native') else 'close>=open heuristic'})")
     print(f"     Delta={v.get('delta', 0):+.4f}  buy={v.get('buy_vol', 0):.4f}  sell={v.get('sell_vol', 0):.4f}")
     print(f"     Unusual={v.get('unusual', False)}  Reversal={v.get('reversal', False)}  OK={g['vol_ok']}")
 
@@ -1711,7 +1904,8 @@ def print_conditions(sig):
 # ============================================================================
 # PLOT (optional)
 # ============================================================================
-def save_plot(candles_15s, fft_res, backup_1m, path="/home/z/my-project/download/fft_scalper_plot.png"):
+def save_plot(candles_15s, fft_res, backup_1m,
+              path="/home/z/my-project/download/fft_scalper_plot.png"):
     if fft_res is None:
         return
     try:
@@ -1724,7 +1918,6 @@ def save_plot(candles_15s, fft_res, backup_1m, path="/home/z/my-project/download
 
         fig, axes = plt.subplots(3, 1, figsize=(12, 10))
 
-        # Panel 1: price + LL/HH + forecast
         ax = axes[0]
         ax.plot(range(n), closes, label="15s close", color="black")
         ax.axvline(fft_res["argmin_idx_15s"], color="green", linestyle="--",
@@ -1735,11 +1928,10 @@ def save_plot(candles_15s, fft_res, backup_1m, path="/home/z/my-project/download
         ax.plot(range(n, n + len(forecast)), forecast, label="5-min forecast", color="blue")
         ax.axhline(fft_res["forecast_peak"], color="blue", linestyle=":", alpha=0.4, label="forecast peak")
         ax.axhline(fft_res["forecast_trough"], color="blue", linestyle=":", alpha=0.4, label="forecast trough")
-        ax.set_title("15s price + LL/HH + 5-min FFT forecast")
+        ax.set_title("15s price + LL/HH + 5-min FFT forecast (Kraken Futures)")
         ax.legend(loc="best", fontsize=8)
         ax.grid(True, alpha=0.3)
 
-        # Panel 2: spectrum magnitude (positive freqs)
         ax = axes[1]
         spectrum = fft_res["spectrum"]
         magnitudes = np.abs(spectrum)
@@ -1750,7 +1942,6 @@ def save_plot(candles_15s, fft_res, backup_1m, path="/home/z/my-project/download
         ax.set_xlabel("cycles / sample")
         ax.grid(True, alpha=0.3)
 
-        # Panel 3: cosine circuit I/Q trace + current point
         ax = axes[2]
         top_bins = fft_res["top_bins"]
         t_arr = np.arange(n)
@@ -1784,13 +1975,13 @@ def save_plot(candles_15s, fft_res, backup_1m, path="/home/z/my-project/download
 def main():
     rt_fee_roe = 2 * ARGS.fee_per_side * ARGS.leverage * 100
     print(f"\n{'='*60}")
-    print(f"FFT Scalper 15s — KuCoin Futures Edition")
+    print(f"FFT Scalper 15s — Kraken Futures data + KuCoin execution")
     print(f"{'='*60}")
-    print(f"Data symbol:        {ARGS.symbol} (Binance spot)")
+    print(f"Kraken symbol:      {ARGS.kraken_symbol} (futures perp)")
     print(f"KuCoin contract:    {ARGS.kucoin_symbol}")
     print(f"Leverage:           {ARGS.leverage}x")
-    print(f"15s window:         {ARGS.window_15s} bars")
-    print(f"1m window:          {ARGS.window_1m} bars")
+    print(f"15s window:         {ARGS.window_15s} bars (real-time WS aggregation)")
+    print(f"1m window:          {ARGS.window_1m} bars (REST historical)")
     print(f"Forecast horizon:   {ARGS.horizon} bars ({ARGS.horizon * 15 / 60:.1f} min)")
     print(f"Fee per side:       {ARGS.fee_per_side * 1e4:.1f} bps maker / "
           f"{ARGS.taker_fee_per_side * 1e4:.1f} bps taker")
@@ -1798,37 +1989,53 @@ def main():
     print(f"Payoff min:         gross={ARGS.payoff_min}  after_fees={ARGS.payoff_after_fees_min}")
     print(f"Time stop:          {ARGS.time_stop_sec}s")
     print(f"ML model:           {ARGS.ml}")
+    print(f"WebSocket:          {'OFF (--no-websocket)' if ARGS.no_websocket else 'ON (real-time trades)'}")
     print(f"Live execution:     {ARGS.live and KUCOIN_CONNECTED}")
     print(f"Sim mode:           {ARGS.sim}")
     print(f"{'='*60}\n")
 
-    engine = SignalEngine(ARGS)
+    engine = SignalEngine(ARGS, kraken=None)
+    kraken = None
 
-    # Fetch initial data
-    print("  [data] fetching initial 15s + 1m candles...")
+    # Fetch / generate initial data
     if ARGS.sim:
+        print("  [data] sim mode — using synthetic candles")
         candles_15s_full = synthetic_candles(2000, start_price=65000.0, vol=0.0008,
                                              drift=0.0, seed=42, period_sec=15)
         candles_1m_full = synthetic_candles(1000, start_price=65000.0, vol=0.001,
                                             drift=0.0, seed=43, period_sec=60)
     else:
-        try:
-            candles_15s_full = fetch_15s_candles(ARGS.symbol, ARGS.window_15s + 50)
-            candles_1m_full = fetch_1m_candles(ARGS.symbol, ARGS.window_1m + 50)
-        except Exception as e:
-            print(f"  [data] fetch failed: {e}; falling back to synthetic data")
-            candles_15s_full = synthetic_candles(2000, start_price=65000.0, vol=0.0008,
-                                                 drift=0.0, seed=42, period_sec=15)
+        kraken = KrakenFuturesClient(ARGS.kraken_symbol)
+        engine.kraken = kraken
+
+        print(f"  [data] fetching historical 1m candles from Kraken Futures REST...")
+        candles_1m_full = kraken.get_candles_1m(limit=max(ARGS.window_1m + 50, ARGS.backtest_bars // 4 + 50))
+        if not candles_1m_full:
+            print("  [data] REST 1m fetch failed; falling back to synthetic data")
+            candles_1s_full = synthetic_candles(2000, start_price=65000.0, vol=0.0008,
+                                                drift=0.0, seed=42, period_sec=15)
             candles_1m_full = synthetic_candles(1000, start_price=65000.0, vol=0.001,
                                                 drift=0.0, seed=43, period_sec=60)
+            candles_15s_full = candles_1s_full
+        else:
+            # Resample 1m to 15s for the initial FFT window and backtest warmup
+            print(f"  [data] got {len(candles_1m_full)} 1m bars; resampling to 15s for warmup...")
+            candles_15s_full = resample_1m_to_15s(candles_1m_full)
+
+        # Start WebSocket (real-time 15s trade aggregation)
+        if not ARGS.no_websocket:
+            print(f"  [ws] connecting to {KRAKEN_FUTURES_WS} ...")
+            kraken.connect_websocket()
+            time.sleep(2)  # let the WS subscribe complete
+        else:
+            print("  [ws] --no-websocket; polling /tickers each loop as a weak real-time feed")
 
     print(f"  [data] 15s bars: {len(candles_15s_full)}  1m bars: {len(candles_1m_full)}")
 
-    # Instant backtest (12-hour replay) to warm up shadow trades and ML
+    # Instant backtest to warm up shadow trades and ML
     if not ARGS.no_backtest:
-        bt_stats = instant_backtest(engine, candles_15s_full, candles_1m_full, verbose=True)
+        instant_backtest(engine, candles_15s_full, candles_1m_full, verbose=True)
     else:
-        bt_stats = None
         print("  [backtest] skipped (--no-backtest)")
 
     # Optional plot
@@ -1839,10 +2046,8 @@ def main():
         backup_1m = analyze_1m_backup(sub_1m, ext_max_age=ARGS.ext_max_age)
         save_plot(sub_15s, fft_res, backup_1m)
 
-    # If sim mode, exit after backtest + plot
     if ARGS.sim:
         print("\n  [sim] backtest complete. Exiting.")
-        # Print final engine stats
         print(f"  [stats] signals={engine.n_signals} taken={engine.n_taken} "
               f"rej_cost={engine.n_rejected_cost} rej_phase={engine.n_rejected_phase} "
               f"rej_vol={engine.n_rejected_vol} rej_ml={engine.n_rejected_ml} "
@@ -1851,6 +2056,15 @@ def main():
             print(f"  [ml] samples_seen={engine.ml.n_seen}")
         return
 
+    # Wait for trade buffer to accumulate (real-time 15s data)
+    if kraken is not None and not ARGS.no_websocket:
+        print(f"  [warmup] waiting {ARGS.warmup_sec}s for WS trade buffer to accumulate...")
+        t0 = time.time()
+        while time.time() - t0 < ARGS.warmup_sec:
+            time.sleep(1.0)
+        n_trades = len(kraken.trades)
+        print(f"  [warmup] trade buffer has {n_trades} trades after {ARGS.warmup_sec}s")
+
     # Live / paper loop
     saved_state = load_trade_state()
     if saved_state:
@@ -1858,6 +2072,8 @@ def main():
               f"{saved_state.get('side', 'unknown')}")
 
     loop_count = 0
+    last_1m_refresh = 0.0
+    candles_1m_full_local = candles_1m_full
 
     while True:
         try:
@@ -1866,25 +2082,37 @@ def main():
             loop_count += 1
             now_ts = time.time()
 
-            # Refresh data
-            try:
-                candles_15s_full = fetch_15s_candles(ARGS.symbol, ARGS.window_15s + 50)
-                candles_1m_full = fetch_1m_candles(ARGS.symbol, ARGS.window_1m + 50)
-            except Exception as e:
+            # Refresh 1m history (every 60s) and merge with Kraken buffer
+            if kraken is not None:
+                if now_ts - last_1m_refresh > 60.0:
+                    fresh_1m = kraken.get_candles_1m(limit=ARGS.window_1m + 50)
+                    if fresh_1m and len(fresh_1m) >= ARGS.window_1m:
+                        candles_1m_full_local = fresh_1m
+                        last_1m_refresh = now_ts
+
+                # If WS disabled, poll ticker as a weak trade tick
+                if ARGS.no_websocket:
+                    kraken.poll_recent_trades_rest()
+
+            if len(candles_1m_full_local) < ARGS.window_1m:
                 if loop_count % 20 == 0:
-                    print(f"  [data] fetch error: {e}")
+                    print(f"  [data] 1m history insufficient: {len(candles_1m_full_local)}")
                 time.sleep(ARGS.loop_sleep)
                 continue
 
-            if len(candles_15s_full) < ARGS.window_15s or len(candles_1m_full) < ARGS.window_1m:
+            # Build the 15s window: native WS trades where available, resampled 1m otherwise
+            if kraken is not None:
+                sub_15s = fetch_15s_candles(kraken, ARGS.window_15s)
+            else:
+                sub_15s = candles_15s_full[-ARGS.window_15s:]
+            sub_1m = candles_1m_full_local[-ARGS.window_1m:]
+
+            if len(sub_15s) < ARGS.window_15s:
                 if loop_count % 20 == 0:
-                    print(f"  [data] not enough data: 15s={len(candles_15s_full)} "
-                          f"1m={len(candles_1m_full)}")
+                    print(f"  [data] 15s window insufficient: {len(sub_15s)}/{ARGS.window_15s}")
                 time.sleep(ARGS.loop_sleep)
                 continue
 
-            sub_15s = candles_15s_full[-ARGS.window_15s:]
-            sub_1m = candles_1m_full[-ARGS.window_1m:]
             current_price = sub_15s[-1]["close"]
 
             # Update shadow trades with the latest price
@@ -1896,7 +2124,6 @@ def main():
             if saved_state and saved_state.get("mode") in ("PAPER", "LIVE"):
                 state_entry_ts = datetime.datetime.strptime(
                     saved_state["entry_time"], "%Y-%m-%d %H:%M:%S").timestamp()
-                # For live + open exchange position, use mark price; else current price
                 check_price = pos["mark_price"] if (saved_state["mode"] == "LIVE"
                                                      and pos["is_open"]
                                                      and pos["mark_price"] > 0) else current_price
@@ -1963,7 +2190,6 @@ def main():
                     clear_trade_state()
                     saved_state = None
 
-                # Still evaluate signal so shadow trades + ML keep updating
                 sig = engine.evaluate(sub_15s, sub_1m)
                 time.sleep(ARGS.loop_sleep)
                 continue
@@ -1972,7 +2198,10 @@ def main():
             sig = engine.evaluate(sub_15s, sub_1m)
 
             if loop_count % 5 == 0:
-                print(f"\n[{now_str}] Scanning (FLAT)  price={current_price:.4f}")
+                native_count = sum(1 for c in sub_15s if not c.get("synthetic", False))
+                print(f"\n[{now_str}] Scanning (FLAT)  price={current_price:.4f}  "
+                      f"15s window native={native_count}/{len(sub_15s)}  "
+                      f"trades_buffered={len(kraken.trades) if kraken else 0}")
                 if sig:
                     print_conditions(sig)
                 print(f"  Stats: signals={engine.n_signals} taken={engine.n_taken} "
@@ -2018,7 +2247,8 @@ def main():
 
         except KeyboardInterrupt:
             print("\n[Bot] Shutting down safely.")
-            # Persist shadow history for next run
+            if kraken is not None:
+                kraken.disconnect_websocket()
             engine.shadow.save(SHADOW_FILE)
             break
         except Exception as e:
